@@ -79,9 +79,10 @@ function getWordHint(word) {
 
 function getUsersArray(room) {
   if (!room) return [];
+  const hostId = (room.users.has(room.creator) ? room.creator : room.playerOrder[0]) || null;
   return Array.from(room.users.values()).map(u => ({
     ...u,
-    isCreator: u.id === room.creator
+    isCreator: u.id === hostId
   }));
 }
 
@@ -127,7 +128,8 @@ function updateRoomState(roomId) {
       gameState: room.gameState,
       currentRound: room.currentRound,
       maxRounds: room.maxRounds,
-      currentWord: isDrawer ? room.currentWord : (room.currentWord ? getWordHint(room.currentWord) : ''),
+      currentWord: isDrawer ? room.currentWord : '',
+      wordHint: isDrawer ? '' : (room.currentWord ? getWordHint(room.currentWord) : ''),
       currentWordLength: room.currentWord ? room.currentWord.length : 0,
       currentDrawer: currentDrawer ? { id: currentDrawer.id, username: currentDrawer.username } : null,
       timeLeft: room.timeLeft,
@@ -241,18 +243,12 @@ io.on('connection', (socket) => {
   // Join or Create Room
   socket.on('joinRoom', (rawRoomId, username, isCreating = false) => {
     if (!rawRoomId || !username) return;
-    const roomId = rawRoomId.toUpperCase();
-
-    // Validation: if user is attempting to join a non-existent room
-    if (!isCreating && !gameRooms.has(roomId)) {
-      socket.emit('roomError', `Room "${roomId}" does not exist. Please check your code.`);
-      return;
-    }
+    const roomId = rawRoomId.trim().toUpperCase();
 
     socket.join(roomId);
     socket.roomId = roomId;
 
-    // Initialize room if missing
+    // Initialize room if missing (auto-creates room for shared room codes)
     if (!gameRooms.has(roomId)) {
       gameRooms.set(roomId, {
         roomId: roomId,
@@ -274,6 +270,10 @@ io.on('connection', (socket) => {
     }
 
     const room = gameRooms.get(roomId);
+
+    if (!room.creator || room.users.size === 0 || !room.users.has(room.creator)) {
+      room.creator = socket.id;
+    }
 
     // Prevent duplicate usernames in same room
     let finalUsername = username.trim();
@@ -315,18 +315,15 @@ io.on('connection', (socket) => {
   });
 
   // Start Game
-  socket.on('startGame', (roomId, maxRounds = 3) => {
-    const cleanRoomId = roomId ? roomId.trim().toUpperCase() : '';
-    const room = gameRooms.get(cleanRoomId);
+  socket.on('startGame', (rawRoomId, maxRounds = 3) => {
+    const roomId = (typeof rawRoomId === 'string' && rawRoomId.trim() ? rawRoomId.trim().toUpperCase() : socket.roomId || '').trim().toUpperCase();
+    const room = gameRooms.get(roomId);
     if (!room) return;
 
-    // Check host: creator ID OR first player in playerOrder
-    const isHost = socket.id === room.creator || (room.playerOrder.length > 0 && room.playerOrder[0] === socket.id);
-
-    if (!isHost) {
+    if (!room.users.has(socket.id)) {
       socket.emit('newMessage', {
         isSystem: true,
-        message: '⚠️ Only the room host can start the game.'
+        message: '⚠️ You must be in the room to start the game.'
       });
       return;
     }
@@ -339,17 +336,39 @@ io.on('connection', (socket) => {
       return;
     }
 
+    if (room.gameState !== 'waiting') {
+      return;
+    }
+
     room.currentRound = 1;
     room.currentDrawerIndex = 0;
     room.maxRounds = Number(maxRounds) || 3;
     resetUserStates(room);
 
-    io.to(cleanRoomId).emit('gameStarted', {
+    io.to(roomId).emit('gameStarted', {
       currentRound: room.currentRound,
       maxRounds: room.maxRounds
     });
 
-    startTurn(cleanRoomId);
+    startTurn(roomId);
+  });
+
+  // Restart Game / Play Again
+  socket.on('restartGame', (rawRoomId) => {
+    const roomId = (typeof rawRoomId === 'string' && rawRoomId.trim() ? rawRoomId.trim().toUpperCase() : socket.roomId || '').trim().toUpperCase();
+    const room = gameRooms.get(roomId);
+    if (!room) return;
+
+    room.gameState = 'waiting';
+    room.currentRound = 0;
+    room.currentDrawerIndex = 0;
+    for (const user of room.users.values()) {
+      user.score = 0;
+      user.hasGuessed = false;
+    }
+    room.canvasHistory = [];
+    io.to(roomId).emit('clear');
+    updateRoomState(roomId);
   });
 
   // Word Selection by Drawer
