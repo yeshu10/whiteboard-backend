@@ -34,6 +34,24 @@ app.use('/api/drawings', drawingRoutes);
 
 // Game state management
 const gameRooms = new Map();
+const generatedRooms = new Set();
+
+// Room validation and registration endpoints
+app.get('/api/rooms/check/:roomId', (req, res) => {
+  const cleanId = (req.params.roomId || '').trim().toUpperCase();
+  const exists = gameRooms.has(cleanId) || generatedRooms.has(cleanId);
+  return res.json({ exists, roomId: cleanId });
+});
+
+app.post('/api/rooms/register', (req, res) => {
+  const { roomId } = req.body || {};
+  if (!roomId || typeof roomId !== 'string') {
+    return res.status(400).json({ error: 'Room ID is required' });
+  }
+  const cleanId = roomId.trim().toUpperCase();
+  generatedRooms.add(cleanId);
+  return res.json({ success: true, roomId: cleanId });
+});
 
 const wordLists = {
   easy: ['Apple', 'House', 'Dog', 'Car', 'Tree', 'Cat', 'Sun', 'Book', 'Fish', 'Bird', 'Star', 'Cup', 'Hat', 'Key', 'Moon', 'Cloud', 'Smile', 'Flower', 'Ball', 'Chair'],
@@ -233,10 +251,21 @@ io.on('connection', (socket) => {
   console.log('A user connected:', socket.id);
 
   // Check if room exists (for join validation)
-  socket.on('checkRoom', (roomId, callback) => {
-    const exists = gameRooms.has(roomId?.toUpperCase());
+  socket.on('checkRoom', (rawRoomId, callback) => {
+    const roomId = (rawRoomId || '').trim().toUpperCase();
+    const exists = gameRooms.has(roomId) || generatedRooms.has(roomId);
     if (typeof callback === 'function') {
-      callback({ exists });
+      callback({ exists, roomId });
+    }
+  });
+
+  socket.on('registerRoom', (rawRoomId, callback) => {
+    const roomId = (rawRoomId || '').trim().toUpperCase();
+    if (roomId) {
+      generatedRooms.add(roomId);
+    }
+    if (typeof callback === 'function') {
+      callback({ success: true, roomId });
     }
   });
 
@@ -245,11 +274,20 @@ io.on('connection', (socket) => {
     if (!rawRoomId || !username) return;
     const roomId = rawRoomId.trim().toUpperCase();
 
+    // Check if room exists / was generated
+    const isRoomValid = gameRooms.has(roomId) || generatedRooms.has(roomId);
+    if (!isCreating && !isRoomValid) {
+      console.log(`Rejecting join: room ${roomId} was not generated or does not exist`);
+      socket.emit('roomError', 'Room not found. Please enter correct code.');
+      return;
+    }
+
     socket.join(roomId);
     socket.roomId = roomId;
 
-    // Initialize room if missing (auto-creates room for shared room codes)
+    // Initialize room if missing
     if (!gameRooms.has(roomId)) {
+      generatedRooms.add(roomId);
       gameRooms.set(roomId, {
         roomId: roomId,
         users: new Map(),
@@ -494,6 +532,14 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('text', (data) => {
+    const room = gameRooms.get(data.roomId);
+    if (room && socket.id === room.currentDrawer?.id) {
+      room.canvasHistory.push({ type: 'text', ...data });
+      socket.to(data.roomId).emit('text', data);
+    }
+  });
+
   socket.on('clear', (roomId) => {
     const room = gameRooms.get(roomId);
     if (room && socket.id === room.currentDrawer?.id) {
@@ -539,6 +585,7 @@ io.on('connection', (socket) => {
         if (room.users.size === 0) {
           clearTimers(room);
           gameRooms.delete(roomId);
+          generatedRooms.delete(roomId);
           console.log(`Room ${roomId} deleted because all players left.`);
         } else if (isWasDrawer && room.gameState === 'drawing') {
           // If active drawer disconnected mid-turn, end turn
